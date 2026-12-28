@@ -1,13 +1,15 @@
 #!/bin/bash
-if [ $# -lt 1 ]
-then
-    echo "Usage: $0 NUMBER_OF_INSTANCES"
-    exit 1
-fi
-
-instances_count=$1
-for ((i = 0; i < $instances_count; i++))
-do
-    port=$((8080 + $i))
-    ps -eaf |grep main.py\ $port|cut -d ' ' -f 5| xargs kill
+# Stop the worker nodes started by start-cluster.sh (SIGTERM: in-flight re-encryptions are
+# finished or reconciled by the TA when the node is back).
+cd "$(dirname "$0")"
+status=0
+for pidFile in .pids/*.pid; do
+    [ -f "$pidFile" ] || continue
+    if pid=$(cat "$pidFile") && kill "$pid" 2>/dev/null; then
+        echo "stopped $(basename "$pidFile" .pid) (pid $pid)"
+    else
+        echo "$(basename "$pidFile" .pid) is not running"
+    fi
+    rm -f "$pidFile"
 done
+exit $status
