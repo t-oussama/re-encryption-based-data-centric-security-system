@@ -1,269 +1,220 @@
-import json
+#!/usr/bin/env python3
+"""Trusted Authority HTTP API.
 
-from simplejson import loads
-from common.encryption_engine.EncryptionEngine import EncryptionMeta
-from lib.TrustedAuthority import TrustedAuthority
+Usage (from the TA directory or anywhere):  python TA/main.py [config.yaml]
+
+Every route except /meta requires either a signed client request (X-Actor, X-Timestamp,
+X-Nonce, X-Signature; see common/auth.py) or, for worker nodes, the enrolment token
+(X-WN-Token).
+"""
+import atexit
 import base64
-import flask
-from flask import request, jsonify
-from Crypto.Hash import SHA256
-from Crypto.Signature import pkcs1_15
-import copy
-import yaml
+import hmac
+import json
+import logging
+import os
+import signal
 import sys
 
-import logging
-log = logging.getLogger('werkzeug')
-log.setLevel(logging.ERROR)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-configFile = 'config.yaml'
-if len(sys.argv) > 1:
-    configFile = sys.argv[1]
+from flask import Flask, jsonify, request  # noqa: E402
 
-with open(configFile, 'r') as file:
-    try:
-        config = yaml.safe_load(file)
-    except yaml.YAMLError as e:
-        print(e)
+from common import net  # noqa: E402
+from common.config import config_dir, load_config  # noqa: E402
+from lib.TrustedAuthority import ApiError, TrustedAuthority  # noqa: E402
 
-app = flask.Flask(__name__)
-app.config['DEBUG'] = config['http']['debug']
+log = logging.getLogger('ta')
 
-ta = TrustedAuthority(config['trusted_authority'])
 
-## Verifies user permissions on an application level:
-#   * R: user can't create new files, but can write to existing ones if owner gives him to associated permission.
-#   * W: user can create new files.
-#   * A: user can make administrative actions (like adding users).
-# Permissions on other files are always determined by their owner, independently from the user's role on the application level
-##
-def auth(request, operation):
-    request.user = request.headers.get('actor')
-    timestamp = float(request.headers.get('timestamp'))
-    signature = base64.b64decode(request.headers.get('signature').encode('ascii'))
-    return ta.auth(request.user, timestamp, signature, operation)
+def create_app(cfg):
+    app = Flask('ta')
+    app.config['DEBUG'] = False        # never expose the Werkzeug debugger
+    ta = TrustedAuthority(cfg)
 
-@app.route('/meta', methods=['GET'])
-def getPublicKey():
-    return jsonify({'publicKey': base64.b64encode(ta.pubKey.export_key()).decode('utf-8')})
+    @app.errorhandler(ApiError)
+    def api_error(e):
+        return jsonify({'error': e.message}), e.status
 
-@app.route('/users', methods=['POST'])
-def addUser():
-    if not auth(request, 'A'):
-        return {'error': 'User is not authorized'}, 403
+    @app.errorhandler(Exception)
+    def unexpected(e):
+        if isinstance(e, ApiError):
+            return api_error(e)
+        log.exception('unhandled error')
+        return jsonify({'error': 'internal error'}), 500
 
-    username = request.json['username']
-    publickey = base64.b64decode(request.json['key'].encode('ascii'))
-    permission = request.json['permission']
+    def body():
+        raw = request.get_data()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ApiError(400, 'request body must be JSON') from None
+        if not isinstance(data, dict):
+            raise ApiError(400, 'request body must be a JSON object')
+        return data
 
-    try:
-        ta.addUser(username, publickey, permission)
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+    def authenticate(level):
+        """Verify the request signature, reject replays, check the system role."""
+        user = ta.authenticate(request.headers, request.method, request.path, request.get_data())
+        if not user.can(level):
+            raise ApiError(403, f'this operation requires the {level} role')
+        return user
 
-    return jsonify(request.json), 201
+    def require_enrolment():
+        token = request.headers.get('X-WN-Token')
+        if not ta.enrolmentToken:
+            raise ApiError(503, 'worker node enrolment is not configured on the TA')
+        if not token or not hmac.compare_digest(token, ta.enrolmentToken):
+            raise ApiError(401, 'invalid worker node enrolment token')
 
-@app.route('/users/<userId>', methods=['DELETE'])
-def deleteUser(userId):
-    if not auth(request, 'A'):
-        return {'error': 'User is not authorized'}, 403
+    @app.get('/meta')
+    def meta():
+        return jsonify({'publicKey': base64.b64encode(ta.pubKey.export_key()).decode('ascii'),
+                        'tokenVersion': 1})
 
-    try:
+    @app.get('/encryption-engine/config')
+    def encryption_engine_config():
+        if request.headers.get('X-WN-Token'):
+            require_enrolment()
+        else:
+            authenticate('R')
+        return jsonify({'data': ta.engineConfig()})
+
+    @app.post('/worker-nodes')
+    def add_worker_node():
+        require_enrolment()
+        node = ta.addWorkerNode(body())
+        log.info('worker node %s registered (%s:%s)', node['id'], node['host'], node['port'])
+        return jsonify(node), 201
+
+    @app.get('/worker-nodes')
+    def get_worker_nodes():
+        authenticate('R')   # clients need the node addresses to fetch the chunks they are allowed to read
+        return jsonify({'data': ta.listWorkerNodes()})
+
+    @app.post('/users')
+    def add_user():
+        authenticate('A')
+        data = body()
+        for field in ('username', 'key', 'permission'):
+            if field not in data:
+                raise ApiError(400, f'missing field {field}')
+        try:
+            publicKey = base64.b64decode(data['key'], validate=True)
+        except Exception:
+            raise ApiError(400, 'key must be the base64 encoded PEM public key') from None
+        created = ta.addUser(data['username'], publicKey, data['permission'])
+        return jsonify({'username': created.username, 'permission': created.permission}), 201
+
+    @app.delete('/users/<userId>')
+    def delete_user(userId):
+        authenticate('A')
         ta.delUser(userId)
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+        return jsonify({'success': True})
 
-    return {}
+    @app.post('/files')
+    def create_file():
+        user = authenticate('W')
+        data = body()
+        file = data.get('file') or {}
+        permissions = data.get('permissions') or {}
+        for field in ('name', 'path', 'size'):
+            if field not in file:
+                raise ApiError(400, f'missing field file.{field}')
+        fileId, meta = ta.createFile(file['name'], file['path'], file['size'],
+                                     permissions.get('r', []), permissions.get('w', []), user)
+        return jsonify({'data': {'fileId': fileId, 'fileSize': meta.size, 'chunkSize': ta.chunkSize,
+                                 'chunks': {chunkId: dict(chunk.toDict(), index=index)
+                                            for index, (chunkId, chunk) in enumerate(meta.chunks.items())}}}), 201
 
-@app.route('/worker-nodes', methods=['POST'])
-def addWorkerNode():
-    try:
-        host = request.json['host']
-        port = request.json['port']
-        nodeId = request.json['nodeId']
-        chunkUploadPort = request.json['chunkUploadPort']
-        chunkFetchPort = request.json['chunkFetchPort']
-        ta.addWorkerNode(nodeId, host, port, chunkUploadPort, chunkFetchPort)
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+    @app.get('/files')
+    def list_files():
+        user = authenticate('R')
+        return jsonify({'data': ta.listFiles(user)})
 
-    return { 'message': 'Worker node "' + nodeId + '" added successfully.' }
+    @app.get('/files/<fileId>/clean')
+    def is_file_clean(fileId):
+        return jsonify({'data': {'clean': ta.isFileClean(fileId, authenticate('R'))}})
 
-@app.route('/worker-nodes', methods=['GET'])
-def getWorkerNodes():
-    if not auth(request, 'A'):
-        return {'error': 'User is not authorized'}, 403
+    @app.get('/files/<fileId>')
+    def get_file(fileId):
+        user = authenticate('R')
+        data, readId, expires = ta.releaseFile(fileId, user)
+        token = ta.issueReadToken(fileId, user, readId, expires)
+        data.update(token, readId=readId, expires=expires)
+        return jsonify({'data': data})
 
-    try:
-        nodes = ta.getWorkerNodes()
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+    @app.post('/chunks/state')
+    def set_chunk_state():
+        user = authenticate('R')
+        data = body()
+        for field in ('fileId', 'chunkId', 'state'):
+            if field not in data:
+                raise ApiError(400, f'missing field {field}')
+        if data['state'] == 'read':
+            ta.reportRead(data['fileId'], data['chunkId'], data.get('readId'), user)
+        elif data['state'] in ('created', 'aborted'):
+            ta.reportWriteResult(data['fileId'], data['chunkId'], user, data['state'] == 'created')
+        else:
+            raise ApiError(400, f"state must be one of {('read', 'created', 'aborted')}")
+        return jsonify({'success': True})
 
-    return jsonify({ 'data': nodes })
+    @app.post('/permission-signature')
+    def permission_signature():
+        """Authorize one chunk write and sign the token the worker node will verify."""
+        user = authenticate('W')
+        data = body()
+        for field in ('fileId', 'chunkId', 'size', 'workerNodeIds', 'ciphertextHash', 'operation', 'encryptionMeta'):
+            if field not in data:
+                raise ApiError(400, f'missing field {field}')
+        if data['operation'] != 'write':
+            raise ApiError(400, "operation must be 'write'")
+        token = ta.registerChunkWrite(data['fileId'], data['chunkId'], user, data['size'], data['workerNodeIds'],
+                                      data['ciphertextHash'], data['encryptionMeta'])
+        return jsonify(token)
 
-@app.route('/encryption-engine/config', methods=['GET'])
-def getEncryptionEngineConfig():
-    # if not auth(request, 'A'):
-    #     return {'error': 'User is not authorized'}, 403
+    @app.delete('/files/<fileId>/access/<userId>')
+    def revoke_access(fileId, userId):
+        user = authenticate('W')
+        hadAccess, rotated = ta.revokeUserAccess(fileId, userId, user)
+        return jsonify({'success': True, 'hadAccess': hadAccess, 'chunksScheduledForReEncryption': rotated})
 
-    try:
-        config = ta.getEncryptionEngineConfig()
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+    @app.post('/files/<fileId>/access/<userId>')
+    def grant_access(fileId, userId):
+        user = authenticate('W')
+        data = body()
+        ta.grantUserAccess(fileId, userId, data.get('permission'), user)
+        return jsonify({'success': True})
 
-    return jsonify({ 'data': config })
+    @app.get('/health')
+    def health():
+        return jsonify({'status': 'ok'})
 
-@app.route('/permission-signature', methods=['POST'])
-def getOperationPermissionSignature():
-    # TODO: implement this properly
-    fileId = request.json['fileId']
-    chunkId = request.json['chunkId']
-    workerNodeIds = request.json['workerNodeIds']
-    ciphertextHash = request.json['ciphertextHash']
-    operation = request.json['operation']
-    size = request.json['size']
-
-
-    encryptionMeta = loads(base64.b64decode(request.json['encryptionMeta'].encode('utf-8')).decode('utf-8'))
-    chunk = ta.getChunk(fileId, chunkId)
-    chunk.encryptionMeta = EncryptionMeta(bytes(encryptionMeta['secret'], 'utf-8'), bytes(encryptionMeta['ctr'], 'utf-8'), bytes(encryptionMeta['iv'], 'utf-8'))
-    chunk.size = size
-    chunk.workerNodeIds = workerNodeIds
-    ta.generateReEncryptionKey(fileId, chunkId)
-
-    data = {
-        'fileId': fileId,
-        'chunkId': chunkId,
-        'size': size,
-        'workerNodeIds': workerNodeIds,
-        'ciphertextHash': ciphertextHash,
-        'operation': operation,
-    }
-    
-    h = SHA256.new(bytes(json.dumps(data), 'utf-8'))
-    signature = pkcs1_15.new(ta.privKey).sign(h)
-    return jsonify({'signature': base64.b64encode(signature).decode()})
-
-@app.route('/files', methods=['POST'])
-def createFile():
-    if not auth(request, 'W'):
-        return {'error': 'User is not authorized'}, 403
-
-    try:
-        fileName = request.json['file']['name']
-        fileSize = request.json['file']['size']
-        filePath = request.json['file']['path']
-        readOnlyUsers = request.json['permissions']['r']
-        readWriteUsers = request.json['permissions']['w']
-        fileMeta = ta.createFile(fileName, fileSize, filePath, readOnlyUsers, readWriteUsers)
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
-
-    return jsonify({ 'data': fileMeta })
-
-@app.route('/files', methods=['GET'])
-def getFiles():
-    if not auth(request, 'R'):
-        return {'error': 'User is not authorized'}, 403
-
-    try:
-        filesMeta = ta.getFilesMetaData()
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
-
-    return jsonify({ 'data': filesMeta })
-
-@app.route('/files/<fileId>/clean', methods=['GET'])
-def isFileClean(fileId):
-    if not auth(request, 'R'):
-        return {'error': 'User is not authorized'}, 403
-
-    try:
-        data = ta.getFile(fileId)
-        usersWithAccess = data.permissions['r'] + data.permissions['w']
-        if not request.user in usersWithAccess:
-            return {'error': 'You do not have permission to read this file'}, 403
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
-
-    # check if all chunks are clean
-    for chunkId in data.chunks.keys():
-        if data.chunks[chunkId].dirty:
-            return jsonify({'data': {'clean': False}})
-    return jsonify({'data': {'clean': True}})
-
-@app.route('/files/<fileId>', methods=['GET'])
-def getFile(fileId):
-    if not auth(request, 'R'):
-        return {'error': 'User is not authorized'}, 403
-
-    try:
-        data = copy.deepcopy(ta.getFile(fileId))
-        usersWithAccess = data.permissions['r'] + data.permissions['w']
-        if not request.user in usersWithAccess:
-            return {'error': 'You do not have permission to read this file'}, 403
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
-
-    h = SHA256.new(bytes(json.dumps({'fileId': fileId}), 'utf-8'))
-    signature = pkcs1_15.new(ta.privKey).sign(h)
-    # map data chunks from bytes to strings
-
-    for chunkId in data.chunks.keys():
-        data.chunks[chunkId].encryptionMeta.secret = data.chunks[chunkId].encryptionMeta.secret.decode()
-        data.chunks[chunkId].encryptionMeta.ctr = data.chunks[chunkId].encryptionMeta.ctr.decode()
-        data.chunks[chunkId].encryptionMeta.iv = data.chunks[chunkId].encryptionMeta.iv.decode()
-        del data.chunks[chunkId].encryptionMeta.rk
-        del data.chunks[chunkId].encryptionMeta.newSecret
-        ta.generateReEncryptionKey(fileId, chunkId)
-    return jsonify({'data': data.toDict(), 'signature': base64.b64encode(signature).decode()})
+    return app, ta
 
 
-@app.route('/chunks/state', methods=['POST'])
-def setState():
-    if not auth(request, 'W'):
-        return {'error': 'User is not authorized'}, 403
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
+    logging.getLogger('werkzeug').setLevel(logging.ERROR)
+    configFile = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.yaml')
+    cfg = load_config(configFile)
+    app, ta = create_app(cfg)
 
-    try:
-        fileId = request.json['fileId']
-        chunkId = request.json['chunkId']
-        state = request.json['state']
-        reEncrypted = ta.updateChunkState(fileId, chunkId, state)
-        # if reEncrypted:
-        #     print('[+] Chunk reEncrypted')
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
+    def shutdown(*_):
+        ta.shutdown()
+        os._exit(0)
 
-    return jsonify({ 'success': True })
-
-@app.route('/files/<fileId>/access/<userId>', methods=['DELETE'])
-def revokeUserAccess(fileId, userId):
-    if not auth(request, 'W'):
-        return {'error': 'User is not authorized'}, 403
-
-    try:
-        # check if user making the request can update the file
-        data = copy.deepcopy(ta.getFile(fileId))
-        usersWithAccess = data.permissions['w']
-        if not request.user in usersWithAccess:
-            return {'error': 'You do not have permission to update this file'}, 403
-    except Exception as e:
-        print(e)
-        return {'error': str(e)}, 400
-
-    ta.revokeUserAccess(userId, fileId)
-    
-    return jsonify({ 'success': True })
+    signal.signal(signal.SIGTERM, shutdown)
+    atexit.register(ta.shutdown)
+    http = cfg.get('http') or {}
+    sslContext = net.server_tls_context(cfg, config_dir(cfg))
+    log.info('TA listening on %s:%s (%s)', http.get('host', '0.0.0.0'), http.get('port', 5000),
+             net.scheme(cfg))
+    app.run(host=http.get('host', '0.0.0.0'), port=int(http.get('port', 5000)), debug=False,
+            threaded=True, use_reloader=False, ssl_context=sslContext)
 
 
-app.run(host=config['http']['host'], port=config['http']['port'])
+if __name__ == '__main__':
+    main()
