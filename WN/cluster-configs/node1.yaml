@@ -1,4 +1,5 @@
-# Worker node configuration. Relative paths resolve against this file's directory.
+# Worker node configuration (same as ../config.yaml, one directory deeper: the paths to the
+# repository root have two levels). Relative paths resolve against this file's directory.
 nodeId: node1
 # Address the clients use to reach this node (the TA hands it to them); use the machine's
 # IP or host name for a multi-host deployment.
@@ -13,7 +14,7 @@ socket:
   uploadPort: 3000
   downloadPort: 3001
 
-dataDir: ./data      # encrypted chunks; safe to lose only if the TA state is lost too
+dataDir: ../data      # encrypted chunks; safe to lose only if the TA state is lost too
 workers: 16          # concurrent chunk transfers
 
 TA:
@@ -23,11 +24,11 @@ TA:
   # variable over committing a value here.
   enrolmentToken: null
   # Optional: PEM file with the TA public key the node must see (pins the TA signing key).
-  # publicKeyFile: ../certs/ta_pub.pem
+  # publicKeyFile: ../../certs/ta_pub.pem
 
 # Create development certificates with:  python utils/generate_dev_certs.py
 tls:
   enabled: true
-  cert: ../certs/wn.crt
-  key: ../certs/wn.key
-  ca: ../certs/ca.crt
+  cert: ../../certs/wn.crt
+  key: ../../certs/wn.key
+  ca: ../../certs/ca.crt

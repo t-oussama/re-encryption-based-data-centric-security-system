@@ -7,7 +7,7 @@ http:
 socket:
   uploadPort: 3010
   downloadPort: 3011
-dataDir: ./data-node2
+dataDir: ../data-node2
 workers: 16
 TA:
   host: localhost
@@ -15,6 +15,6 @@ TA:
   enrolmentToken: null
 tls:
   enabled: true
-  cert: ../certs/wn.crt
-  key: ../certs/wn.key
-  ca: ../certs/ca.crt
+  cert: ../../certs/wn.crt
+  key: ../../certs/wn.key
+  ca: ../../certs/ca.crt
