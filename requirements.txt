@@ -1,0 +1,6 @@
+# Runtime dependencies of the Trusted Authority, the worker nodes and the client.
+flask>=3.0
+pycryptodome>=3.20
+pyyaml>=6.0
+requests>=2.31
+cryptography>=42.0    # only for utils/generate_dev_certs.py

@@ -1,32 +1,87 @@
 #!/bin/bash
+# Run Client/PerformanceTest.py for several cipher block sizes: for each block size the TA and
+# two worker nodes are started with a fresh state, the benchmark runs, and they are stopped.
+#
+#   ./init.sh                                   # block size 32, file sizes 5MB 500MB 1GB
+#   ./init.sh 512 1024 2048                     # other block sizes
+#   SIZES="5MB" POLICY=strict WINDOW=60 ./init.sh
+#   TLS=off ./init.sh                           # without TLS (isolated host only)
+#
+# Needs `bash setup.sh` once (dependencies, cipher library, certificates, keys) and the input
+# files data/random_text_<size> (utils/generateRandomInput.py). Logs go to Benchmarking/logs/
+# and Client/logs/<block size>/.
+set -uo pipefail
+cd "$(dirname "$0")"
+root=$(cd .. && pwd)
+PYTHON=${PYTHON:-python3}
+[ $# -gt 0 ] || set -- 32
+SIZES=${SIZES:-5MB 500MB 1GB}
+POLICY=${POLICY:-lazy}
+WINDOW=${WINDOW:-300}
+TLS=${TLS:-on}
 
-# for blockSize in '32' '512' '1024'
-for blockSize in '32'
-do
-    echo "Cleanup all python3.9 processes"
-    pkill -f python3.9
+tlsFlag=()
+scheme=https
+if [ "$TLS" = off ]; then
+    tlsFlag=(--no-tls)
+    scheme=http
+elif [ ! -f "$root/certs/ca.crt" ]; then
+    echo "certs/ is missing: run 'python utils/generate_dev_certs.py' (or TLS=off)" >&2
+    exit 1
+fi
 
-    echo "Running with block size $blockSize"
-    rm -r "../Client/logs/$blockSize" 2>/dev/null
-    mkdir ../Client/logs/$blockSize 2>/dev/null
-    python3 setup.py $blockSize >/dev/null
-    
-    cwd=`pwd`
-    cd ../TA
-    python3.9 ./main.py $cwd/config.yaml | xargs -I {} echo '<TA>:: ' {} &
-    sleep 2
-    
-    cd ../WN
-    python3.9 ./main.py ./cluster-configs/node1.yaml | xargs -I {} echo '<WN1>:: ' {} &
-    python3.9 ./main.py ./cluster-configs/node2.yaml | xargs -I {} echo '<WN2>:: ' {} &
-    sleep 2
+# One enrolment secret per run, shared by the TA and the worker nodes through the environment.
+export WN_ENROLMENT_TOKEN=${WN_ENROLMENT_TOKEN:-$("$PYTHON" -c 'import secrets; print(secrets.token_hex(16))')}
+mkdir -p logs
 
-    cd ../Client
-    python3.9 ./PerformanceTest.py $blockSize
+start() {   # name directory arguments...
+    local name=$1 dir=$2
+    shift 2
+    (cd "$dir" && nohup "$PYTHON" "$@" >> "$root/Benchmarking/logs/$name.log" 2>&1 & echo $! > "$root/Benchmarking/logs/$name.pid")
+    echo "started $name (pid "$(cat "logs/$name.pid")")"
+}
+stop() {
+    for pidFile in logs/*.pid; do
+        [ -f "$pidFile" ] || continue
+        if pid=$(cat "$pidFile") && kill "$pid" 2>/dev/null; then
+            echo "stopped $(basename "$pidFile" .pid) (pid $pid)"
+        fi
+        rm -f "$pidFile"
+    done
+}
+trap stop EXIT
 
-    echo "Cleanup all python3.9 processes"
-    pkill -f python3.9
-    cd ../Benchmarking
-    ./cleanup.sh 2>/dev/null
-    echo -e "---------------------------------------------------------------\n\n"
-done 
+waiting() {   # url
+    "$PYTHON" - "$1" <<'EOF'
+import ssl, sys, urllib.request
+context = ssl.create_default_context()
+context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=2, context=context)
+except OSError:
+    sys.exit(1)
+EOF
+}
+wait_http() {   # url...
+    for url in "$@"; do
+        for _ in $(seq 1 60); do
+            waiting "$url" && return 0
+            sleep 0.5
+        done
+    done
+    echo "some component did not become ready (see logs/*.log)" >&2
+    return 1
+}
+
+for blockSize in "$@"; do
+    echo "== block size $blockSize, policy $POLICY, access window ${WINDOW}s"
+    rm -rf state ../Client/data ../WN/data ../WN/data-node2
+    "$PYTHON" setup.py --block-size "$blockSize" --policy "$POLICY" --window "$WINDOW" "${tlsFlag[@]}"
+    start ta "$root/TA" main.py "$root/Benchmarking/config.yaml"
+    start node1 "$root/WN" main.py cluster-configs/node1.yaml
+    start node2 "$root/WN" main.py cluster-configs/node2.yaml
+    wait_http "$scheme://localhost:5000/health" "$scheme://localhost:8080/health" "$scheme://localhost:8081/health" || exit 1
+    # shellcheck disable=SC2086
+    (cd ../Client && "$PYTHON" PerformanceTest.py "$blockSize" $SIZES)
+    stop
+done

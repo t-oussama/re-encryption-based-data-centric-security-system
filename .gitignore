@@ -1,15 +1,32 @@
-.vscode/*
-# Local History for Visual Studio Code
+# Editors
+.vscode/
+.idea/
 .history/
-
-# Built Visual Studio Code Extensions
 *.vsix
 
-aont-based-encryption/bin
-aont-based-encryption/libcrypto.so
-aont-based-encryption/libcrypto.so.1.1
-backups
-data
-**/__pycache__
+# Python
+__pycache__/
+*.py[cod]
+
+# Cipher build output (bash aont_based_encryption/build.sh)
+aont_based_encryption/bin/
+
+# Keys, certificates and runtime state are generated locally and never committed:
+#   utils/generate_keys.py       -> TA/keys, TA/authorized_users, user_keys
+#   utils/generate_dev_certs.py  -> certs
+certs/
+TA/keys/
+TA/state/
+TA/authorized_users/
+user_keys/
+
+# Chunk data, downloads and benchmark state
+data/
+Client/data/
+WN/data*/
+Benchmarking/state/
+Benchmarking/logs/
+WN/.pids/
+backups/
 todo
-requirements.txt
+Benchmarking/config.yaml
