@@ -1,16 +1,48 @@
+# Trusted Authority configuration. Relative paths resolve against this file's directory.
 http:
   host: '0.0.0.0'
   port: 5000
-  debug: true
+
+# TLS is strongly recommended: chunk keys travel from the TA to clients and re-encryption
+# keys from the TA to worker nodes. Create development certificates with
+#   python utils/generate_dev_certs.py
+# and set `enabled: false` only for isolated experiments.
+tls:
+  enabled: true
+  cert: ../certs/ta.crt
+  key: ../certs/ta.key
+  ca: ../certs/ca.crt
+
+# Secret that worker nodes must present (X-WN-Token) to register. Leave null and set the
+# WN_ENROLMENT_TOKEN environment variable instead of committing a secret.
+workerNodes:
+  enrolmentToken: null
+
+auth:
+  maxClockSkew: 5      # accepted clock difference (seconds) between clients and the TA
+  tokenTtl: 120        # lifetime (seconds) of the tokens the TA signs for chunk writes and re-encryptions
 
 trusted_authority:
+  chunkSize: 1048576   # bytes of plaintext per chunk
+  keyDir: ./keys       # TA signing keys (generated on first start when missing)
+  # usersDir: ./authorized_users   # initial users, imported on the first start (utils/generate_keys.py)
+  stateDir: ./state    # encrypted snapshot + write-ahead log (generated on first start)
+  persistInterval: 1.0 # seconds between state snapshots when something changed
+  encryption_engine:
+    blockSize: 512     # cipher block size in bytes (>= 32)
+    logPerformance: false
   re_encryption:
     triggers:
-      read: true
-      write: true
+      read: true       # rotate chunk keys after they were handed to a client
+      write: true      # rotate chunk keys after a writer uploaded a chunk
     scheduling:
-      lazy: false
-      lastAccessTimeOffset: 300 # In seconds
-  encryption_engine:
-    blockSize: 1024
-    logPerformance: false
+      policy: strict   # strict | lazy | ttl-afu
+      # Access window (seconds) counted from the FIRST release of the current chunk key.
+      # When it closes the chunk is re-encrypted no matter what the clients did.
+      maxAccessWindow: 300
+      # lazy only: rotate this long after the last reader reported, bounded by maxAccessWindow.
+      lazyDelay: 30
+    workers: 4         # concurrent re-encryptions
+    retry:
+      maxAttempts: 5
+      delay: 1         # seconds, multiplied by the attempt number

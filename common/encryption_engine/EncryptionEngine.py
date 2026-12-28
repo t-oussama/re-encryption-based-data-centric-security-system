@@ -1,81 +1,112 @@
-import secrets
-import string
-import sys
+"""Symmetric encryption engine with re-encryption support (used by TA, worker nodes and clients).
+
+Chunk layout: the plaintext is zero-padded to a whole number of blocks, encrypted with
+the AONT + permutation cipher (see aont_based_encryption/AontBasedEncryption.cpp) and
+stored as ciphertext of length (blocks + 1) * blockSize. The real plaintext length is
+kept in the chunk metadata (`size`) and checked on decryption.
+"""
+import base64
+import hashlib
+import logging
 import os
 
-from simplejson import dumps
-BASE_DIR = os.path.dirname(__file__)
-sys.path.append(f'{BASE_DIR}/../../aont_based_encryption')
+from aont_based_encryption.AontBasedEncryption import AontBasedEncryption, CipherError
 
-from Crypto.Hash import SHA256
-from AontBasedEncryption import AontBasedEncryption
+log = logging.getLogger('encryptionEngine')
 
-import hashlib
+MIN_BLOCK_SIZE = 32
 
-class KeyPair:
-    def __init__(self, secretKey: bytes, publicKey: bytes) -> None:
-        self.secretKey: bytes = secretKey
-        self.publicKey: bytes = publicKey
-        self.cypher = None
+
+class IntegrityError(Exception):
+    """The decrypted data does not match its recorded length/padding (wrong key or tampered ciphertext)."""
+
 
 class EncryptionMeta:
-    def __init__(self, secret, ctr, iv = None):
-        self.secret = secret
-        self.ctr = ctr
-        self.iv = iv
-        self.newSecret = None
-        self.rk = None
+    """Per-chunk key material: a random secret and the cipher counter (iv == ctr)."""
+
+    def __init__(self, secret: bytes, ctr: bytes, iv: bytes = None):
+        self.secret = bytes(secret)
+        self.ctr = bytes(ctr)
+        self.iv = bytes(iv) if iv is not None else self.ctr
 
     def toDict(self):
-        return self.__dict__
+        return {
+            'secret': base64.b64encode(self.secret).decode('ascii'),
+            'ctr': base64.b64encode(self.ctr).decode('ascii'),
+            'iv': base64.b64encode(self.iv).decode('ascii'),
+        }
+
+    @staticmethod
+    def fromDict(d):
+        return EncryptionMeta(base64.b64decode(d['secret']), base64.b64decode(d['ctr']), base64.b64decode(d['iv']))
+
+    def __repr__(self):
+        return f'EncryptionMeta(secret=<{len(self.secret)} bytes>, iv=<{len(self.iv)} bytes>)'
+
 
 class EncryptionEngine:
-    def __init__(self, blockSize = 32, logPerformance = False) -> None:
-        print('ENCRYPTION_ENGINE::blockSize: ', blockSize)
+    def __init__(self, blockSize=32, logPerformance=False):
+        blockSize = int(blockSize)
+        if blockSize < MIN_BLOCK_SIZE:
+            raise ValueError(f'blockSize must be at least {MIN_BLOCK_SIZE} bytes')
+        self.blockSize = blockSize
         self.enc = AontBasedEncryption(blockSize, logPerformance)
 
-    def __generateEncryptionContext__(self, secret):
-        prfKey1 = SHA256.new(data=secret).digest()
-        prfKey2 = SHA256.new(data=prfKey1).digest()
-        prfKey3 = SHA256.new(data=prfKey2).digest()
+    @staticmethod
+    def _keys(secret):
+        prfKey1 = hashlib.sha256(secret).digest()
+        prfKey2 = hashlib.sha256(prfKey1).digest()
+        prfKey3 = hashlib.sha256(prfKey2).digest()
         return prfKey1, prfKey2, prfKey3
 
-    def genEncryptionMeta(self):
-        secret = b''.join(secrets.choice(string.ascii_letters + string.digits).encode() for i in range(self.enc.get_block_size()))
-        ctr = b''.join(secrets.choice(string.ascii_letters + string.digits).encode() for i in range(self.enc.get_block_size()))
-        return EncryptionMeta(secret, ctr)
-
-    def encrypt(self, message, encryptionMeta):
-        prfKey1, prfKey2, prfKey3 = self.__generateEncryptionContext__(encryptionMeta.secret)
-        iv, cipher = self.enc.encrypt(encryptionMeta.ctr, prfKey1, prfKey2, prfKey3, message)
-        encryptionMeta.iv = iv
-        return encryptionMeta, cipher
-
-    def decrypt(self, ciphertext, encryptionMeta):
-        prfKey1, prfKey2, prfKey3 = self.__generateEncryptionContext__(encryptionMeta.secret)
-        return self.enc.decrypt(encryptionMeta.ctr, prfKey1, prfKey2, prfKey3, ciphertext, encryptionMeta.iv)
-
-    def reEncrypt(self, ciphertext, reEncryptionKey, iv):
-        reEncryptionKey1 = reEncryptionKey['reEncryptionKey1']
-        key2 = reEncryptionKey['key2']
-        newKey2 = reEncryptionKey['newKey2']
-        reEncryptionKey3 = reEncryptionKey['reEncryptionKey3']
-        return self.enc.re_encrypt(reEncryptionKey1, key2, newKey2, reEncryptionKey3, iv, ciphertext)
-
-    def getReEncryptionKey(self, oldSecret, newSecret, ciphertextLen):
-        prfKey1, prfKey2, prfKey3 = self.__generateEncryptionContext__(oldSecret)
-        newPrfKey1, newPrfKey2, newPrfKey3 = self.__generateEncryptionContext__(newSecret)
-        key1 = self.enc.generate_permutation_key(prfKey1, self.enc.get_block_size()*8)
-        key2 = self.enc.generate_permutation_key(prfKey2, self.enc.get_block_size()*8)
-        key3 = self.enc.generate_permutation_key(prfKey3, ciphertextLen//self.enc.get_block_size() - 1)
-
-        newKey1 = self.enc.generate_permutation_key(newPrfKey1, self.enc.get_block_size()*8)
-        newKey2 = self.enc.generate_permutation_key(newPrfKey2, self.enc.get_block_size()*8)
-        newKey3 = self.enc.generate_permutation_key(newPrfKey3, ciphertextLen//self.enc.get_block_size() - 1)
-
-        reEncryptionKey1 = self.enc.find_conversion_key(key1, newKey1)
-        reEncryptionKey3 = self.enc.find_conversion_key(key3, newKey3)
-        return {'reEncryptionKey1': reEncryptionKey1, 'reEncryptionKey3': reEncryptionKey3, 'key2': key2, 'newKey2': newKey2}
-
     def getBlockSize(self):
-        return self.enc.get_block_size()
+        return self.blockSize
+
+    def genEncryptionMeta(self):
+        """Fresh key material for one chunk. Never reuse it across chunks."""
+        return EncryptionMeta(os.urandom(32), os.urandom(self.blockSize))
+
+    def cipher_len(self, dataLen):
+        blocks = -(-dataLen // self.blockSize)
+        return (blocks + 1) * self.blockSize
+
+    def encrypt(self, message: bytes, encryptionMeta: EncryptionMeta) -> bytes:
+        padding = (-len(message)) % self.blockSize
+        _, cipher = self.enc.encrypt(encryptionMeta.ctr, *self._keys(encryptionMeta.secret), message + bytes(padding))
+        return cipher
+
+    def decrypt(self, ciphertext: bytes, encryptionMeta: EncryptionMeta, dataLen: int) -> bytes:
+        if dataLen is None or dataLen < 0:
+            raise IntegrityError('chunk has no recorded plaintext length')
+        if len(ciphertext) != self.cipher_len(dataLen):
+            raise IntegrityError(f'ciphertext length {len(ciphertext)} does not match the expected length for {dataLen} bytes')
+        padded = self.enc.decrypt(encryptionMeta.ctr, *self._keys(encryptionMeta.secret), ciphertext, encryptionMeta.iv)
+        if any(padded[dataLen:]):
+            raise IntegrityError('decrypted padding is not zero: wrong key or tampered ciphertext')
+        return padded[:dataLen]
+
+    def reEncrypt(self, ciphertext: bytes, reEncryptionKey: dict, iv: bytes) -> bytes:
+        try:
+            _, cipher = self.enc.re_encrypt(reEncryptionKey['reEncryptionKey1'], reEncryptionKey['key2'],
+                                            reEncryptionKey['newKey2'], reEncryptionKey['reEncryptionKey3'], iv, ciphertext)
+        except CipherError as e:
+            raise IntegrityError(f're-encryption failed: {e}') from None
+        return cipher
+
+    def getReEncryptionKey(self, oldSecret, newSecret, cipherLen):
+        prfKey1, prfKey2, prfKey3 = self._keys(oldSecret)
+        newPrfKey1, newPrfKey2, newPrfKey3 = self._keys(newSecret)
+        bits = self.blockSize * 8
+        blocks = cipherLen // self.blockSize - 1
+        key1 = self.enc.generate_permutation_key(prfKey1, bits)
+        key2 = self.enc.generate_permutation_key(prfKey2, bits)
+        key3 = self.enc.generate_permutation_key(prfKey3, blocks)
+        newKey1 = self.enc.generate_permutation_key(newPrfKey1, bits)
+        newKey2 = self.enc.generate_permutation_key(newPrfKey2, bits)
+        newKey3 = self.enc.generate_permutation_key(newPrfKey3, blocks)
+        return {
+            'reEncryptionKey1': self.enc.find_conversion_key(key1, newKey1),
+            'reEncryptionKey3': self.enc.find_conversion_key(key3, newKey3),
+            'key2': key2,
+            'newKey2': newKey2,
+        }

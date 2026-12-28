@@ -1,10 +1,20 @@
+# Second worker node for a local cluster:  python main.py ./cluster-configs/node2.yaml
+nodeId: node2
+advertisedHost: localhost
 http:
   host: '0.0.0.0'
   port: 8081
-  debug: true
-TA:
-  host: 'localhost'
-  port: 5000
 socket:
   uploadPort: 3010
   downloadPort: 3011
+dataDir: ../data-node2
+workers: 16
+TA:
+  host: localhost
+  port: 5000
+  enrolmentToken: null
+tls:
+  enabled: true
+  cert: ../../certs/wn.crt
+  key: ../../certs/wn.key
+  ca: ../../certs/ca.crt

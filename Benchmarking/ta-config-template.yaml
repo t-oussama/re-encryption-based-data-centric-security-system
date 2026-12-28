@@ -1,16 +1,41 @@
+# Trusted Authority configuration of a benchmark run. Benchmarking/setup.py renders it to
+# Benchmarking/config.yaml; relative paths resolve against that file's directory.
 http:
   host: '0.0.0.0'
   port: 5000
-  debug: false
+
+tls:
+  enabled: $TLS
+  cert: ../certs/ta.crt
+  key: ../certs/ta.key
+  ca: ../certs/ca.crt
+
+# Leave null: init.sh exports WN_ENROLMENT_TOKEN for the TA and the worker nodes.
+workerNodes:
+  enrolmentToken: null
+
+auth:
+  maxClockSkew: 5
+  tokenTtl: 120
 
 trusted_authority:
+  chunkSize: $CHUNK_SIZE
+  keyDir: ../TA/keys                 # same signing key and initial users as the development TA
+  usersDir: ../TA/authorized_users
+  stateDir: ./state        # empty at the start of every run
+  persistInterval: 1.0
+  encryption_engine:
+    blockSize: $BLOCK_SIZE
+    logPerformance: false
   re_encryption:
     triggers:
       read: true
       write: true
     scheduling:
-      lazy: true
-      lastAccessTimeOffset: 0 # In seconds
-  encryption_engine:
-    blockSize: $BLOCK_SIZE
-    logPerformance: false
+      policy: $POLICY
+      maxAccessWindow: $MAX_ACCESS_WINDOW
+      lazyDelay: 30
+    workers: 4
+    retry:
+      maxAttempts: 5
+      delay: 1

@@ -1,16 +1,24 @@
+"""Performance log: one line per timed action, format
+    <operation>::<action>[::<chunkId>] - <seconds> - <start> - <end>
+(the format consumed by the scripts under performance/system)."""
+import os
+import threading
+
+
 class Logger:
-    def __init__(self, logId):
-        self.file = open(f'./logs/{logId}.log', 'w')
+    def __init__(self, logId, logDir=None):
+        logDir = logDir or os.environ.get('CLIENT_LOG_DIR') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+        self.path = os.path.join(logDir, f'{logId}.log')
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)   # logId may contain a sub-directory
+        self.file = open(self.path, 'w')
+        self._lock = threading.Lock()
 
     def log(self, line):
-        self.file.write(line + '\n')
+        with self._lock:
+            self.file.write(line + '\n')
 
     def logPerformance(self, id, start, end):
         self.log(f'{id} - {end - start} - {start} - {end}')
 
-    def sizeof_fmt(self, num, suffix="B"):
-        for unit in ["", "K", "M", "G", "T", "P"]:
-            if abs(num) < 1024.0:
-                return f"{num:3.1f}{unit}{suffix}"
-            num /= 1024.0
-        return f"{num:.1f}Yi{suffix}"
+    def close(self):
+        self.file.close()

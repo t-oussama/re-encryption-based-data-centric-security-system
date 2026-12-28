@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# Log analysis and plots (performance/system, aont_based_encryption/AnalyzeBlockSizeBenchmark.py)
+matplotlib
+numpy
+pandas

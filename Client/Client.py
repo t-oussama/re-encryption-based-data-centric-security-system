@@ -1,307 +1,299 @@
-import sys
-import os
+"""Client library: uploads, downloads and user/permission management on behalf of one user.
 
-from simplejson import dumps, loads
-from Logger import Logger
-from threading import Thread, Lock
-
-BASE_DIR = os.path.dirname(__file__)
-sys.path.append(f'{BASE_DIR}../common')
-
-from Crypto.PublicKey import RSA
-from Crypto.Signature import pkcs1_15
-from Crypto.Hash import SHA256
-import time
+Every TA request is signed by the user's private key over (actor, timestamp, nonce,
+method, path, body), so a captured request cannot be replayed or reused for another call.
+"""
 import base64
-import requests
+import hashlib
+import json
+import logging
 import os
-from common.constants import CHUNK_SIZE
-from common.encryption_engine.EncryptionEngine import EncryptionEngine
-from common.encryption_engine.EncryptionEngine import EncryptionMeta
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-import socket
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(BASE_DIR))
+sys.path.insert(0, BASE_DIR)
+
+import requests  # noqa: E402
+from Crypto.PublicKey import RSA  # noqa: E402
+
+from common import auth, net  # noqa: E402
+from common.config import config_dir, load_config  # noqa: E402
+from common.encryption_engine.EncryptionEngine import EncryptionEngine, EncryptionMeta  # noqa: E402
+from Logger import Logger  # noqa: E402
+
+log = logging.getLogger('client')
+
+
+class ClientError(Exception):
+    def __init__(self, status, message):
+        super().__init__(f'{status}: {message}')
+        self.status = status
+        self.message = message
+
+
+class ChunkRotatedError(ClientError):
+    """The chunk was re-encrypted while it was being read: read the file again."""
+
+
+class TokenExpiredError(ClientError):
+    """The read token expired mid-file (the access window closed): read the file again."""
+
 
 class Client:
-    def __init__(self, admin, logFileName = 'default'):
-        USER_KEYS_DIR = '../user_keys'
-        
-        self.admin = admin
-        # Load admin keys
-        f = open(f'{USER_KEYS_DIR}/{self.admin}/priv.key','r')
-        self.adminPrivKey = RSA.import_key(f.read())
-        f.close()
-        f = open(f'{USER_KEYS_DIR}/{self.admin}/pub.key','r')
-        self.adminPubKey = RSA.import_key(f.read())
-        f.close()
-        # Get encryption engine config
-        response = requests.get('http://localhost:5000/encryption-engine/config') #, headers = authData)
-        self.encryptionEngineConfig = loads(response.text)['data']
-        self.encryptionEngine = EncryptionEngine(self.encryptionEngineConfig['blockSize'], self.encryptionEngineConfig['logPerformance'])
-        self.logger = Logger(logFileName)
+    def __init__(self, username, logId=None, configPath=None):
+        self.username = username
+        self.cfg = load_config(configPath or os.path.join(BASE_DIR, 'config.yaml'))
+        base = config_dir(self.cfg)
+        self.keysDir = os.path.normpath(os.path.join(base, os.path.expanduser(self.cfg.get('keysDir', '../user_keys'))))
+        self.privKey = auth.load_key(os.path.join(self.keysDir, username, 'priv.key'))
+        self.session = net.http_session(self.cfg, base)
+        self.tls = net.client_tls_context(self.cfg, base)
+        self.taUrl = f"{net.scheme(self.cfg)}://{self.cfg['TA']['host']}:{self.cfg['TA']['port']}"
+        self.maxWorkers = max(1, int(self.cfg.get('maxWorkers', 8)))
+        self.downloadDir = os.path.normpath(os.path.join(base, os.path.expanduser(self.cfg.get('downloadDir', './data'))))
+        logDir = os.environ.get('CLIENT_LOG_DIR') or os.path.join(base, os.path.expanduser(self.cfg.get('logDir', './logs')))
+        self.logger = Logger(logId, logDir) if logId else None
+        engineCfg = self.request('GET', '/encryption-engine/config')['data']
+        self.engine = EncryptionEngine(engineCfg['blockSize'])
+        self.chunkSize = int(engineCfg['chunkSize'])
 
-    def getRequestMeta(self, username, key):
-        timestamp = time.time()
-        h = SHA256.new(bytes(f'{username};{timestamp}', 'utf-8'))
-        signature = pkcs1_15.new(key).sign(h)
-        return timestamp, signature
+    # ---------------------------------------------------------------- TA requests
+    def request(self, method, path, payload=None):
+        body = json.dumps(payload).encode('utf-8') if payload is not None else b''
+        headers = auth.signed_headers(self.privKey, self.username, method, path, body)
+        headers['Content-Type'] = 'application/json'
+        response = self.session.request(method, self.taUrl + path, data=body if payload is not None else None,
+                                        headers=headers, timeout=120)
+        if response.status_code >= 400:
+            try:
+                message = response.json().get('error')
+            except ValueError:
+                message = response.text[:200]
+            raise ClientError(response.status_code, message or response.reason)
+        return response.json() if response.content else {}
 
-    # Add user
-    def addUser(self, username, permission):
-        # Generate user keys
+    def _log(self, name, start, chunkId=None):
+        if self.logger:
+            self.logger.logPerformance(f'{name}::{chunkId}' if chunkId else name, start, time.time())
+
+    # ---------------------------------------------------------------- user and permission management
+    def addUser(self, username, permission, saveKeys=True):
+        """Admin only. Creates the user on the TA and keeps the generated private key locally."""
         key = RSA.generate(2048)
-        publickey = key.publickey()
+        publicKey = base64.b64encode(key.publickey().export_key('PEM')).decode('ascii')
+        self.request('POST', '/users', {'username': username, 'permission': permission, 'key': publicKey})
+        if saveKeys:
+            directory = os.path.join(self.keysDir, username)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            fd = os.open(os.path.join(directory, 'priv.key'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(key.export_key('PEM'))
+            with open(os.path.join(directory, 'pub.key'), 'wb') as f:
+                f.write(key.publickey().export_key('PEM'))
+        return key
 
-        # Prepare request meta data
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        data = { 'username': username, 'permission': permission, 'key': base64.b64encode(publickey.export_key("PEM")).decode("ascii") }
-        return requests.post('http://localhost:5000/users', json = data, headers = authData)
-
-    # Delete user
-    def deleteUser(self, userId):
-        # Prepare request meta data
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        return requests.delete(f'http://localhost:5000/users/{userId}', headers = authData)
-    
-    # revoke user access to a file
-    def revokeUserAccess(self, userId, fileId):
-        startTime = time.time()
-        # Prepare request meta data
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        res = requests.delete(f'http://localhost:5000/files/{fileId}/access/{userId}', headers = authData)
-        self.logger.logPerformance('revoke_access::total', startTime, time.time())
-        return res
-
-    def getWorkerNodes(self):
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        response = requests.get('http://localhost:5000/worker-nodes', headers = authData)
-        return response.json()['data']
-
-    def _handleChunkUpload(self, fileMeta, chunkId, plaintext, encryptionMeta, chunkTimes):
-        chunkTimes['encryption'][chunkId] = {'start': time.time()}
-        encryptionMeta, ciphertext = self.encryptionEngine.encrypt(plaintext, encryptionMeta)
-        chunkTimes['encryption'][chunkId]['end'] = time.time()
-        # TODO: del plaintext
-        
-        chunkTimes['hash'][chunkId] = {'start': time.time()}
-        ciphertextHash = SHA256.new(data=ciphertext).digest()
-        chunkTimes['hash'][chunkId]['end'] = time.time()
-
-        chunkTimes['opSignatureGen'][chunkId] = {'start': time.time()}
-        workersIds = list(map(lambda e: e['id'], fileMeta['chunks'][chunkId]['workerNodeIds']))
-        authRequest = {
-            'fileId': fileMeta['fileId'],
-            'chunkId': chunkId,
-            'size': CHUNK_SIZE,
-            'workerNodeIds': workersIds,
-            'encryptionMeta': base64.b64encode(dumps(encryptionMeta.__dict__, ensure_ascii=False).encode('utf-8')).decode(),
-            'ciphertextHash': base64.b64encode(ciphertextHash).decode(),
-            'operation': 'write'
-        }
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        response = requests.post('http://localhost:5000/permission-signature', json = authRequest, headers = authData)
-        opSignature = response.json()['signature']
-        chunkTimes['opSignatureGen'][chunkId]['end'] = time.time()
-        # TODO: think about solving Man in the middle attacks
-
-        # TODO: use workerId to identify worker url
-        chunkTimes['uploadOpSigVerification'][chunkId] = {'start': time.time()}
-        ciphertextLen = len(ciphertext)
-        del authRequest['encryptionMeta']
-        meta = { 'authRequest': authRequest, 'signature': opSignature, 'dataLen': ciphertextLen }
-        uploadSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        uploadSocket.connect((fileMeta['chunks'][chunkId]['workerNodeIds'][0]['host'], int(fileMeta['chunks'][chunkId]['workerNodeIds'][0]['chunkUploadPort'])))
-        uploadSocket.send(dumps(meta, ensure_ascii=False).encode('utf-8'))
-        
-        # receive server reply about auth check verification
-        # TODO: handle the different cases of WN reply
-        response = uploadSocket.recv(1)
-        chunkTimes['uploadOpSigVerification'][chunkId]['end'] = time.time()
-
-        # stream data
-        chunkTimes['upload'][chunkId] = {'start': time.time()}
-        for i in range(0, ciphertextLen, 2048):
-            uploadSocket.send(ciphertext[i:min(ciphertextLen, i+2048)])
-
-        # TODO: del ciphertext
-        response = uploadSocket.recv(1)
-        if response != b'1':
-            print(' [!] Unexpected error. Exiting ...')
-            exit(1)
-        chunkTimes['upload'][chunkId]['end'] = time.time()
-
-        # Inform the TA that the chunk was created
-        # TA can later decide if it should be re-encrypted
-        chunkTimes['taStateUpdate'][chunkId] = {'start': time.time()}
-        requests.post('http://localhost:5000/chunks/state', json = {'fileId': fileMeta['fileId'], 'chunkId': chunkId, 'state': 'created'}, headers = authData)
-        chunkTimes['taStateUpdate'][chunkId]['end'] = time.time()
-
-    def uploadFile(self, localFilePath, remoteDirectory, remoteFilename, usersWithReadOnly, usersWithReadWrite):
-        uploadStartTime = time.time()
-        metaCreationStartTime = time.time()
-        usersWithReadOnly = list(map(lambda e: e.strip(), usersWithReadOnly.split(',')))
-        usersWithReadWrite = list(map(lambda e: e.strip(), usersWithReadWrite.split(',')))
-
-        fileSize = os.path.getsize(localFilePath)
-
-        data = {
-            'file': {
-                'name': remoteFilename,
-                'path': remoteDirectory,
-                'size': fileSize,
-            },
-            'permissions': {
-                'r': usersWithReadOnly,
-                'w': usersWithReadWrite
-            }
-        }
-
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        response = requests.post('http://localhost:5000/files', json = data, headers = authData)
-        fileMeta = response.json()['data']
-        metaCreationEndTime = time.time()
-        
-        chunksIds = fileMeta['chunks'].keys()
-        # Initially all chunks are encrypted with the same key but with different ivs
-        encryptionMeta = self.encryptionEngine.genEncryptionMeta()
-        chunkTimes = {
-            'fileRead': {},
-            'encryption': {},
-            'hash': {},
-            'opSignatureGen': {},
-            'uploadOpSigVerification': {},
-            'upload': {},
-            'taStateUpdate': {},
-        }
-        with open(localFilePath, 'rb') as file:
-            threads = []
-            # for each chunk
-            for chunkId in chunksIds:
-                # read CHUNK_SIZE bytes from file
-                chunkTimes['fileRead'][chunkId] = {'start': time.time()}
-                plaintext = file.read(CHUNK_SIZE)
-                chunkTimes['fileRead'][chunkId]['end'] = time.time()
-
-                thread = Thread(target=lambda:self._handleChunkUpload(fileMeta, chunkId, plaintext, encryptionMeta, chunkTimes))
-                thread.start()
-                threads.append(thread)
-
-            for thread in threads:
-                thread.join()
-            print('[+] File created successfully')
-        
-        # performance logs
-        self.logger.logPerformance('upload::total', uploadStartTime, time.time())
-        self.logger.logPerformance('upload::metaCreation', metaCreationStartTime, metaCreationEndTime)
-        for key in chunkTimes.keys():
-            for chunkId in chunkTimes[key].keys():
-                self.logger.logPerformance(f'upload::{key}::{chunkId}', chunkTimes[key][chunkId]['start'], chunkTimes[key][chunkId]['end'])
-
-        return fileMeta['fileId']
+    def deleteUser(self, username):
+        return self.request('DELETE', f'/users/{username}')
 
     def listFiles(self):
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        response = requests.get('http://localhost:5000/files', headers = authData)
-        filesMeta = response.json()
-        for fileMeta in filesMeta['data']:
-            print(f"* {fileMeta['path']}{fileMeta['name']}  ({fileMeta['id']})")
+        return self.request('GET', '/files')['data']
 
-    def _handleChunkDownload(self, fileMeta, fileId, chunkId, workerNodes, opSignature, chunkTimes, resultIndex, results, mutex):
-        chunkTimes['chunkDownload'][chunkId] = {'start': time.time()}
-        downloadSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        workerNodeId = fileMeta['chunks'][chunkId]['workerNodeIds'][0]
-        workerNode = list(filter(lambda element: element['id'] == workerNodeId, workerNodes))[0]
-        downloadSocket.connect((workerNode['host'], int(workerNode['chunkFetchPort'])))
-        downloadSocket.send(dumps({'authRequest': {'fileId': fileId}, 'signature': opSignature, 'chunkId': chunkId}, ensure_ascii=False).encode('utf-8'))
-        bytes_received = 0
-        data = b''
-        while bytes_received < CHUNK_SIZE+self.encryptionEngineConfig['blockSize']:
-            sentLen = min(CHUNK_SIZE+self.encryptionEngineConfig['blockSize'] - bytes_received, 2048)
-            data += downloadSocket.recv(sentLen)
-            bytes_received = bytes_received + sentLen
-        # send feedback to server
-        downloadSocket.send(b'1')
-        chunkTimes['chunkDownload'][chunkId]['end'] = time.time()
+    def getWorkerNodes(self):
+        return self.request('GET', '/worker-nodes')['data']
 
-        # Inform the TA that the chunk was read
-        # TA can later decide if it should be re-encrypted
-        chunkTimes['taStateUpdate'][chunkId] = {'start': time.time()}
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        requests.post('http://localhost:5000/chunks/state', json = {'fileId': fileId, 'chunkId': chunkId, 'state': 'read'}, headers = authData)
-        chunkTimes['taStateUpdate'][chunkId]['end'] = time.time()
+    def grantUserAccess(self, userId, fileId, permission):
+        return self.request('POST', f'/files/{fileId}/access/{userId}', {'permission': permission})
 
-        chunkTimes['chunkDecryption'][chunkId] = {'start': time.time()}
-        ctr = bytes(fileMeta['chunks'][chunkId]['encryptionMeta']['ctr'], 'utf-8')
-        iv = bytes(fileMeta['chunks'][chunkId]['encryptionMeta']['iv'], 'utf-8')
-        secret = bytes(fileMeta['chunks'][chunkId]['encryptionMeta']['secret'], 'utf-8')
-        encryptionMeta = EncryptionMeta(secret, ctr, iv)
-        plain = self.encryptionEngine.decrypt(data, encryptionMeta)
-        chunkTimes['chunkDecryption'][chunkId]['end'] = time.time()
-        with mutex:
-            results[resultIndex] = plain
+    def revokeUserAccess(self, userId, fileId):
+        start = time.time()
+        result = self.request('DELETE', f'/files/{fileId}/access/{userId}')
+        self._log('revoke_access::total', start)
+        return result
 
-    def downloadFile(self, fileId):
-        # wait until file is clean
-        waitFileCleanStartTime = time.time()
-        isClean = False
-        while not isClean:
-            timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-            authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-            response = requests.get(f'http://localhost:5000/files/{fileId}/clean', headers = authData)
-            responseObject = response.json()
-            isClean = responseObject['data']['clean']
-        waitFileCleanEndTime = time.time()
+    # ---------------------------------------------------------------- upload
+    def uploadFile(self, localFilePath, remoteDirectory, remoteFilename, readOnlyUsers, readWriteUsers):
+        """Encrypt `localFilePath` chunk by chunk (fresh key material for every chunk) and upload it."""
+        readOnlyUsers = self._userList(readOnlyUsers)
+        readWriteUsers = self._userList(readWriteUsers)
+        fileSize = os.path.getsize(localFilePath)
+        if fileSize <= 0:
+            raise ValueError('cannot upload an empty file')
+        uploadStart = time.time()
+        start = time.time()
+        created = self.request('POST', '/files', {
+            'file': {'name': remoteFilename, 'path': remoteDirectory, 'size': fileSize},
+            'permissions': {'r': readOnlyUsers, 'w': readWriteUsers},
+        })['data']
+        self._log('upload::metaCreation', start)
+        fileId = created['fileId']
+        nodes = {node['id']: node for node in self.getWorkerNodes()}
+        chunks = sorted(created['chunks'].values(), key=lambda c: c['index'])
+        with open(localFilePath, 'rb') as file, ThreadPoolExecutor(max_workers=self.maxWorkers) as pool:
+            futures = []
+            for chunk in chunks:
+                start = time.time()
+                plaintext = file.read(self.chunkSize)     # read sequentially, process in parallel
+                self._log('upload::fileRead', start, chunk['id'])
+                futures.append(pool.submit(self._uploadChunk, fileId, chunk, plaintext, nodes))
+            for future in futures:
+                future.result()                           # re-raise the first failure
+        self._log('upload::total', uploadStart)
+        return fileId
 
-        downloadStartTime = time.time()
-        chunkTimes = {
-            'chunkDownload': {},
-            'taStateUpdate': {},
-            'chunkDecryption': {},
-            'fileWrite': {},
-        }
+    def _uploadChunk(self, fileId, chunk, plaintext, nodes):
+        chunkId = chunk['id']
+        meta = self.engine.genEncryptionMeta()
+        start = time.time()
+        ciphertext = self.engine.encrypt(plaintext, meta)
+        self._log('upload::encryption', start, chunkId)
+        start = time.time()
+        ciphertextHash = base64.b64encode(hashlib.sha256(ciphertext).digest()).decode('ascii')
+        self._log('upload::hash', start, chunkId)
+        start = time.time()
+        token = self.request('POST', '/permission-signature', {
+            'fileId': fileId, 'chunkId': chunkId, 'size': len(plaintext), 'workerNodeIds': chunk['workerNodeIds'],
+            'ciphertextHash': ciphertextHash, 'operation': 'write', 'encryptionMeta': meta.toDict(),
+        })
+        self._log('upload::opSignatureGen', start, chunkId)
+        node = nodes[chunk['workerNodeIds'][0]]
+        request = dict(token, fileId=fileId, chunkId=chunkId, dataLen=len(ciphertext))
+        try:
+            sock = net.connect(node['host'], int(node['chunkUploadPort']), self.tls)
+            try:
+                net.send_json(sock, request)
+                self._checkReply(net.recv_json(sock))
+                self._log('upload::uploadOpSigVerification', start, chunkId)
+                start = time.time()
+                net.send_blob(sock, ciphertext)
+                self._checkReply(net.recv_json(sock))
+                self._log('upload::upload', start, chunkId)
+            finally:
+                sock.close()
+        except Exception:
+            # tell the TA now instead of waiting for the write token to expire; the worker
+            # node's epoch counter decides whether the write is kept
+            self._reportWrite(fileId, chunkId, 'aborted')
+            raise
+        start = time.time()
+        self._reportWrite(fileId, chunkId, 'created')
+        self._log('upload::taStateUpdate', start, chunkId)
 
-        fetchFileMetaStartTime = time.time()
-        timestamp, signature = self.getRequestMeta(self.admin, self.adminPrivKey)
-        authData = { 'actor': self.admin, 'timestamp': str(timestamp), 'signature': base64.b64encode(signature).decode("ascii") }
-        response = requests.get(f'http://localhost:5000/files/{fileId}', headers = authData)
-        responseObject = response.json()
-        opSignature = responseObject['signature'] # TODO: check if this is actually working
-        fileMeta = responseObject['data']
-        fetchFileMetaEndTime = time.time()
+    def _reportWrite(self, fileId, chunkId, state):
+        try:
+            self.request('POST', '/chunks/state', {'fileId': fileId, 'chunkId': chunkId, 'state': state})
+        except (ClientError, requests.RequestException) as e:
+            log.warning('could not report chunk %s as %s: %s', chunkId, state, e)
 
-        fetchWorkerNodesStartTime = time.time()
-        workerNodes = self.getWorkerNodes()
-        fetchWorkerNodesEndTime = time.time()
-        outputFile = open(f'./data/{fileId}', 'wb')
-        results = {}
-        threads = []
-        mutex = Lock()
-        for index, chunkId in enumerate(fileMeta['chunks'].keys()):
-            thread = Thread(target=lambda: self._handleChunkDownload(fileMeta, fileId, chunkId, workerNodes, opSignature, chunkTimes, index, results, mutex))
-            thread.start()
-            threads.append(thread)
-            thread.join()
+    def updateFile(self, fileId, localFilePath):
+        """Overwrite every chunk of an existing file with new content and fresh keys."""
+        self._waitUntilClean(fileId)
+        data = self._fetchFileMeta(fileId)
+        nodes = {node['id']: node for node in self.getWorkerNodes()}
+        chunks = sorted(data['chunks'].values(), key=lambda c: c['index'])
+        with open(localFilePath, 'rb') as file, ThreadPoolExecutor(max_workers=self.maxWorkers) as pool:
+            futures = [pool.submit(self._uploadChunk, fileId, chunk, file.read(self.chunkSize), nodes) for chunk in chunks]
+            for future in futures:
+                future.result()
+        return fileId
 
-        for index, thread in enumerate(threads):
-            # thread.join()
-            chunkTimes['fileWrite'][chunkId] = {'start': time.time()}
-            outputFile.write(results[index])
-            chunkTimes['fileWrite'][chunkId]['end'] = time.time()
-        outputFile.close()
-        # TODO: This is to check if some time is wasted on file close
+    @staticmethod
+    def _checkReply(reply):
+        if not reply.get('ok'):
+            if reply.get('code') == 'chunk_rotated':
+                raise ChunkRotatedError(409, reply.get('error'))
+            if 'expired' in str(reply.get('error')):
+                raise TokenExpiredError(403, reply.get('error'))
+            raise ClientError(403, reply.get('error') or 'worker node rejected the request')
 
-        # performance logs
-        self.logger.logPerformance('download::waitFileClean', waitFileCleanStartTime, waitFileCleanEndTime)
-        self.logger.logPerformance('download::total', downloadStartTime, time.time())
-        self.logger.logPerformance('download::fileMetaFetch', fetchFileMetaStartTime, fetchFileMetaEndTime)
-        self.logger.logPerformance('download::fetchWorkerNodes', fetchWorkerNodesStartTime, fetchWorkerNodesEndTime)
-        for key in chunkTimes.keys():
-            for chunkId in chunkTimes[key].keys():
-                self.logger.logPerformance(f'download::{key}::{chunkId}', chunkTimes[key][chunkId]['start'], chunkTimes[key][chunkId]['end'])
+    @staticmethod
+    def _userList(users):
+        if isinstance(users, str):
+            return [u.strip() for u in users.split(',') if u.strip()]
+        return list(users or [])
+
+    # ---------------------------------------------------------------- download
+    def downloadFile(self, fileId, outputPath=None, attempts=5):
+        """Fetch, decrypt and reassemble a file. Returns the output path.
+
+        A read can be cut short legitimately (an access window the reader joined late
+        closes, or another reader's report triggered a rotation): the whole file is then
+        read again with fresh metadata.
+        """
+        downloadStart = time.time()
+        start = time.time()
+        self._waitUntilClean(fileId)
+        self._log('download::waitFileClean', start)
+        for attempt in range(1, attempts + 1):
+            data = self._fetchFileMeta(fileId)
+            nodes = {node['id']: node for node in self.getWorkerNodes()}
+            chunks = sorted(data['chunks'].values(), key=lambda c: c['index'])
+            results = [None] * len(chunks)
+            try:
+                with ThreadPoolExecutor(max_workers=self.maxWorkers) as pool:
+                    futures = [pool.submit(self._downloadChunk, nodes, fileId, chunk, data['token'],
+                                           data['signature'], data['readId']) for chunk in chunks]
+                    for index, future in enumerate(futures):
+                        results[index] = future.result()
+                break
+            except (ChunkRotatedError, TokenExpiredError) as e:
+                if attempt == attempts:
+                    raise
+                log.warning('read of %s interrupted (%s): starting over', fileId, e)
+                self._waitUntilClean(fileId)
+        outputPath = outputPath or os.path.join(self.downloadDir, fileId)
+        os.makedirs(os.path.dirname(outputPath) or '.', exist_ok=True)
+        with open(outputPath, 'wb') as file:
+            for index, chunk in enumerate(chunks):
+                start = time.time()
+                file.write(results[index])
+                self._log('download::fileWrite', start, chunk['id'])
+        self._log('download::total', downloadStart)
+        return outputPath
+
+    def _waitUntilClean(self, fileId, timeout=600):
+        deadline = time.time() + timeout
+        while not self.request('GET', f'/files/{fileId}/clean')['data']['clean']:
+            if time.time() > deadline:
+                raise TimeoutError(f'file {fileId} is still being re-encrypted')
+            time.sleep(0.2)
+
+    def _fetchFileMeta(self, fileId, timeout=600):
+        deadline = time.time() + timeout
+        while True:
+            start = time.time()
+            try:
+                data = self.request('GET', f'/files/{fileId}')['data']
+                self._log('download::fileMetaFetch', start)
+                return data
+            except ClientError as e:
+                if e.status != 409 or time.time() > deadline:
+                    raise
+                time.sleep(0.2)    # a rotation started meanwhile: retry
+
+    def _downloadChunk(self, nodes, fileId, chunk, token, signature, readId):
+        chunkId = chunk['id']
+        node = nodes[chunk['workerNodeIds'][0]]
+        start = time.time()
+        sock = net.connect(node['host'], int(node['chunkFetchPort']), self.tls)
+        try:
+            net.send_json(sock, {'fileId': fileId, 'chunkId': chunkId, 'epoch': chunk['epoch'],
+                                 'token': token, 'signature': signature})
+            self._checkReply(net.recv_json(sock))
+            ciphertext = net.recv_blob(sock)
+        finally:
+            sock.close()
+        self._log('download::chunkDownload', start, chunkId)
+        start = time.time()
+        try:
+            # advisory: lets the TA rotate the chunk right away (strict policy)
+            self.request('POST', '/chunks/state', {'fileId': fileId, 'chunkId': chunkId, 'state': 'read', 'readId': readId})
+        except ClientError as e:
+            log.warning('read report for chunk %s rejected: %s', chunkId, e)
+        self._log('download::taStateUpdate', start, chunkId)
+        start = time.time()
+        plaintext = self.engine.decrypt(ciphertext, EncryptionMeta.fromDict(chunk['encryptionMeta']), chunk['size'])
+        self._log('download::chunkDecryption', start, chunkId)
+        return plaintext
