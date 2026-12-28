@@ -8,8 +8,8 @@ import threading
 class Logger:
     def __init__(self, logId, logDir=None):
         logDir = logDir or os.environ.get('CLIENT_LOG_DIR') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
-        os.makedirs(logDir, exist_ok=True)
         self.path = os.path.join(logDir, f'{logId}.log')
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)   # logId may contain a sub-directory
         self.file = open(self.path, 'w')
         self._lock = threading.Lock()
 
