@@ -1,4 +1,4 @@
-"""Client configuration. Relative paths resolve against this file's directory."""
+# Client configuration. Relative paths resolve against this file's directory.
 TA:
   host: localhost
   port: 5000

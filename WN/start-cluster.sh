@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 PYTHON=${PYTHON:-python3}
-: "${WN_ENROLMENT_TOKEN:?set WN_ENROLMENT_TOKEN to the TA's workerNodes.enrolmentToken}"
+: "${WN_ENROLMENT_TOKEN:?set WN_ENROLMENT_TOKEN to the enrolment token of the TA (workerNodes.enrolmentToken)}"
 
 [ $# -gt 0 ] || set -- cluster-configs/node1.yaml cluster-configs/node2.yaml
 mkdir -p .pids
