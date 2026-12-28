@@ -1,0 +1,14 @@
+"""Client configuration. Relative paths resolve against this file's directory."""
+TA:
+  host: localhost
+  port: 5000
+
+# Verify the TA and worker node certificates against this CA (utils/generate_dev_certs.py).
+tls:
+  enabled: true
+  ca: ../certs/ca.crt
+
+keysDir: ../user_keys   # <keysDir>/<user>/priv.key, created by utils/generate_keys.py
+maxWorkers: 8           # chunks encrypted / downloaded in parallel
+logDir: ./logs          # performance logs (override with CLIENT_LOG_DIR)
+downloadDir: ./data     # files fetched with downloadFile(fileId) land here

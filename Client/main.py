@@ -1,71 +1,47 @@
-from Client import Client
+#!/usr/bin/env python3
+"""Interactive client.
+
+Usage:  python Client/main.py <username> [config.yaml]
+The user's private key is read from <keysDir>/<username>/priv.key (see Client/config.yaml).
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from Client import Client, ClientError  # noqa: E402
 
 
-# admin = input('Enter your username: ')
-admin='user1'
-client = Client(admin)
+def main():
+    if len(sys.argv) < 2:
+        sys.exit('usage: python main.py <username> [config.yaml]')
+    client = Client(sys.argv[1], configPath=sys.argv[2] if len(sys.argv) > 2 else None)
+    commands = {
+        '1': ('Add user', lambda: client.addUser(input('Username: '), input('Permission [R,W,A]: '))),
+        '2': ('Delete user', lambda: client.deleteUser(input('Username: '))),
+        '3': ('List worker nodes', lambda: print('\n'.join(str(n) for n in client.getWorkerNodes()))),
+        '4': ('Upload file', lambda: print('fileId:', client.uploadFile(
+            input('Local path: '), input('Remote directory: '), input('Remote file name: '),
+            input('Read-only users (comma separated): '), input('Read-write users (comma separated): ')))),
+        '5': ('List files', lambda: [print(f"* {f['path']}{f['name']}  ({f['id']}, {f['size']} bytes)") for f in client.listFiles()]),
+        '6': ('Download file', lambda: print('saved to', client.downloadFile(input('File id: ')))),
+        '7': ('Grant file access', lambda: client.grantUserAccess(input('Username: '), input('File id: '), input('Permission [r,w]: '))),
+        '8': ('Revoke file access', lambda: client.revokeUserAccess(input('Username: '), input('File id: '))),
+    }
+    while True:
+        print('\n** Commands **')
+        for key, (label, _) in commands.items():
+            print(f'{key}. {label}')
+        print('0. Exit')
+        choice = input('-> ').strip()
+        if choice == '0':
+            return
+        if choice in commands:
+            try:
+                commands[choice][1]()
+            except ClientError as e:
+                print(f'[!] {e}')
 
-def addUser():
-    username = input('Username: ')
-    permission = input('Permission [R,W,A]: ')
-    client.addUser(username, permission)
 
-def deleteUser():
-    username = input('Username: ')
-    client.deleteUser(username)
-
-def revokeUserAccess():
-    username = input('Username: ')
-    fileId = input('File id: ')
-    client.revokeUserAccess(username, fileId)
-
-def uploadFile():
-    # localFilePath = input('Path to local file: ')
-    # remoteDirectory = input('Directory: ')
-    # remoteFilename = input('File name: ')
-    # usersWithReadOnly = input('Comma separated list of users with Read Only access (u1, u2, u3...): ')
-    # usersWithReadWrite = input('Comma separated list of users with Read Write access (u1, u2, u3...): ')
-
-    localFilePath = '../data/random_text'
-    remoteDirectory = '/'
-    remoteFilename = 'test'
-    usersWithReadOnly = 'user3'
-    usersWithReadWrite = 'user1,user2'
-    client.uploadFile(localFilePath, remoteDirectory, remoteFilename, usersWithReadOnly, usersWithReadWrite)
-
-def downloadFile():
-    fileId = input('File id: ')
-    client.downloadFile(fileId)
-
-cmd = -1
-
-            # chunk size:      1048576
-            # ciphertext len:  1048608
-            # chunk file size: 2097216
-
-while cmd != '0':
-    print('**************************************************************')
-    print('** Commands **')
-    print('1. Add user')
-    print('2. Delete user')
-    print('3. Get worker nodes')
-    print('4. Upload file')
-    print('5. List files')
-    print('6. Download File')
-    print('7. Revoke user access to file')
-    print('0. Exit\n')
-    cmd = input('-> ')
-    if cmd == '1':
-        addUser()
-    elif cmd == '2':
-        deleteUser()
-    elif cmd == '3':
-        client.getWorkerNodes()
-    elif cmd == '4':
-        uploadFile()
-    elif cmd == '5':
-        client.listFiles()
-    elif cmd == '6':
-        downloadFile()
-    elif cmd == '7':
-        revokeUserAccess()
+if __name__ == '__main__':
+    main()
