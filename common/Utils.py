@@ -1,16 +1,8 @@
 def xor(a: bytes, b: bytes) -> bytes:
-    if not len(a) == len(b):
-        raise Exception("Expected both xor parameters to have same length")
-
-    result = []
-    for i in range(0, len(a)):
-        result.append(a[i] ^ b[i])
-    return bytes(result)
+    if len(a) != len(b):
+        raise ValueError('Expected both xor parameters to have the same length')
+    return bytes(x ^ y for x, y in zip(a, b))
 
 
 def toDict(dictionary, func):
-    res = {}
-    for key in dictionary.keys():
-        res[key] = func(dictionary[key])
-
-    return res
+    return {key: func(dictionary[key]) for key in dictionary}
