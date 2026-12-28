@@ -60,7 +60,7 @@ WN/start-cluster.sh                  # node1 and node2 (cluster-configs/), logs 
 WN/stop-cluster.sh
 
 python3 Client/main.py user1         # interactive client (the user's key is user_keys/user1/priv.key)
-python3 Client/Scenario1.py          # user1 uploads ../data/random_text, user3 downloads and compares it
+python3 Client/Scenario1.py          # user1 uploads data/random_text, user3 downloads and compares it
 ```
 
 The client library is usable directly:
