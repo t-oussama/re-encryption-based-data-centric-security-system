@@ -15,7 +15,12 @@ from Client import Client, ClientError  # noqa: E402
 def main():
     if len(sys.argv) < 2:
         sys.exit('usage: python main.py <username> [config.yaml]')
-    client = Client(sys.argv[1], configPath=sys.argv[2] if len(sys.argv) > 2 else None)
+    try:
+        client = Client(sys.argv[1], configPath=sys.argv[2] if len(sys.argv) > 2 else None)
+    except FileNotFoundError as e:
+        sys.exit(f'no key for "{sys.argv[1]}" ({e.filename}): create the user with utils/generate_keys.py')
+    except ClientError as e:
+        sys.exit(f'cannot reach the Trusted Authority: {e}')
     commands = {
         '1': ('Add user', lambda: client.addUser(input('Username: '), input('Permission [R,W,A]: '))),
         '2': ('Delete user', lambda: client.deleteUser(input('Username: '))),
