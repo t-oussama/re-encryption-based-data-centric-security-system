@@ -8,8 +8,8 @@
 #   TLS=off ./init.sh                           # without TLS (isolated host only)
 #
 # Needs `bash setup.sh` once (dependencies, cipher library, certificates, keys) and the input
-# files data/random_text_<size> (utils/generateRandomInput.py). Logs go to Benchmarking/logs/
-# and Client/logs/<block size>/.
+# files data/random_text_<size> (utils/generateRandomInput.py). Server logs go to
+# Benchmarking/logs/, the measurements to Client/logs/<block size>/ (overwritten).
 set -uo pipefail
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
@@ -37,7 +37,11 @@ mkdir -p logs
 start() {   # name directory arguments...
     local name=$1 dir=$2
     shift 2
-    (cd "$dir" && nohup "$PYTHON" "$@" >> "$root/Benchmarking/logs/$name.log" 2>&1 & echo $! > "$root/Benchmarking/logs/$name.pid")
+    (
+        cd "$dir" || exit 1
+        nohup "$PYTHON" "$@" >> "$root/Benchmarking/logs/$name.log" 2>&1 &
+        echo $! > "$root/Benchmarking/logs/$name.pid"
+    )
     echo "started $name (pid "$(cat "logs/$name.pid")")"
 }
 stop() {
@@ -50,6 +54,7 @@ stop() {
     done
 }
 trap stop EXIT
+status=0
 
 waiting() {   # url
     "$PYTHON" - "$1" <<'EOF'
@@ -82,6 +87,8 @@ for blockSize in "$@"; do
     start node2 "$root/WN" main.py cluster-configs/node2.yaml
     wait_http "$scheme://localhost:5000/health" "$scheme://localhost:8080/health" "$scheme://localhost:8081/health" || exit 1
     # shellcheck disable=SC2086
-    (cd ../Client && "$PYTHON" PerformanceTest.py "$blockSize" $SIZES)
+    # shellcheck disable=SC2086
+    (cd ../Client && "$PYTHON" PerformanceTest.py "$blockSize" $SIZES) || status=1
     stop
 done
+exit $status

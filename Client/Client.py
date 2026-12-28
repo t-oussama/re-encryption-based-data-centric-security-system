@@ -54,7 +54,8 @@ class Client:
         self.taUrl = f"{net.scheme(self.cfg)}://{self.cfg['TA']['host']}:{self.cfg['TA']['port']}"
         self.maxWorkers = max(1, int(self.cfg.get('maxWorkers', 8)))
         self.downloadDir = os.path.normpath(os.path.join(base, os.path.expanduser(self.cfg.get('downloadDir', './data'))))
-        self.logger = Logger(logId, os.environ.get('CLIENT_LOG_DIR') or self.cfg.get('logDir')) if logId else None
+        logDir = os.environ.get('CLIENT_LOG_DIR') or os.path.join(base, os.path.expanduser(self.cfg.get('logDir', './logs')))
+        self.logger = Logger(logId, logDir) if logId else None
         engineCfg = self.request('GET', '/encryption-engine/config')['data']
         self.engine = EncryptionEngine(engineCfg['blockSize'])
         self.chunkSize = int(engineCfg['chunkSize'])

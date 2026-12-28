@@ -25,6 +25,7 @@ auth:
 trusted_authority:
   chunkSize: 1048576   # bytes of plaintext per chunk
   keyDir: ./keys       # TA signing keys (generated on first start when missing)
+  # usersDir: ./authorized_users   # initial users, imported on the first start (utils/generate_keys.py)
   stateDir: ./state    # encrypted snapshot + write-ahead log (generated on first start)
   persistInterval: 1.0 # seconds between state snapshots when something changed
   encryption_engine:

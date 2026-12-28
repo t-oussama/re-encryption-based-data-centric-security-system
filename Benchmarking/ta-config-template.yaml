@@ -20,7 +20,8 @@ auth:
 
 trusted_authority:
   chunkSize: $CHUNK_SIZE
-  keyDir: ../TA/keys       # same signing key as the development TA
+  keyDir: ../TA/keys                 # same signing key and initial users as the development TA
+  usersDir: ../TA/authorized_users
   stateDir: ./state        # empty at the start of every run
   persistInterval: 1.0
   encryption_engine:

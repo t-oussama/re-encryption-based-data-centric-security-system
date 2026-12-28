@@ -77,6 +77,7 @@ class TrustedAuthority:
         self.rotateOnWrite = bool((reCfg.get('triggers') or {}).get('write', True))
         self.enrolmentToken = env_or('WN_ENROLMENT_TOKEN', (cfg.get('workerNodes') or {}).get('enrolmentToken'))
         self.persistInterval = float(taCfg.get('persistInterval', 1.0))
+        self.usersDir = self._path(taCfg.get('usersDir', './authorized_users'))
         if not self.enrolmentToken:
             log.warning('no worker node enrolment token configured (workerNodes.enrolmentToken or WN_ENROLMENT_TOKEN): '
                         'worker nodes will not be able to register')
@@ -670,7 +671,7 @@ class TrustedAuthority:
 
     def _seedUsers(self):
         """First start without a state file: import the users created by utils/generate_keys.py."""
-        usersFile = self._path('./authorized_users/users_permissions')
+        usersFile = os.path.join(self.usersDir, 'users_permissions')
         if not os.path.exists(usersFile):
             return
         with open(usersFile) as f:
@@ -679,7 +680,7 @@ class TrustedAuthority:
                 if not line:
                     continue
                 username, permission = line.split(',')
-                with open(self._path(f'./authorized_users/keys/{username}.key')) as kf:
+                with open(os.path.join(self.usersDir, 'keys', f'{username}.key')) as kf:
                     user = User(username, RSA.import_key(kf.read()), permission)
                 self.users[username] = user
         log.info('seeded %d user(s) from %s', len(self.users), usersFile)
